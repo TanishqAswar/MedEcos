@@ -4,7 +4,11 @@ const { protect, authorize } = require('../middleware/authMiddleware');
 const Prescription = require('../models/Prescription');
 const User = require('../models/User');
 const Appointment = require('../models/Appointment');
+const LabTestOrder = require('../models/LabTestOrder');
 const abhaController = require('../controllers/abhaController');
+const { resolvePatient, buildPatientRecordFilter } = require('../utils/patientResolver');
+const { findActiveGrant } = require('../services/consentService');
+const { logAuditEvent } = require('../services/auditService');
 
 const crypto = require('crypto');
 
@@ -46,16 +50,39 @@ router.post('/prescriptions', protect, authorize('Doctor'), async (req, res) => 
             signaturePayload: payload
         });
 
-        // Mark the active appointment as Finished
-        const appointment = await Appointment.findOne({
+        // Mark the active appointment as Completed
+        const appointmentFilter = {
             doctorId: req.user.id,
-            abhaId: abhaId,
             status: { $in: ['Pending', 'Confirmed'] }
-        }).sort({ date: 1 });
-        
+        };
+        const resolvedPatient = await resolvePatient(abhaId);
+        if (resolvedPatient) {
+            appointmentFilter.$or = [
+                { abhaId: abhaId },
+                { patientId: resolvedPatient._id }
+            ];
+        } else {
+            appointmentFilter.abhaId = abhaId;
+        }
+        const appointment = await Appointment.findOne(appointmentFilter).sort({ date: 1 });
+
         if (appointment) {
-            appointment.status = 'Finished';
+            appointment.status = 'Completed';
             await appointment.save();
+        }
+
+        if (resolvedPatient) {
+            await logAuditEvent({
+                req,
+                patientId: resolvedPatient._id,
+                actorId: req.user._id,
+                actorRole: 'Doctor',
+                actorName: req.user.username || 'Doctor',
+                action: 'PRESCRIPTION_CREATED',
+                resourceType: 'Prescription',
+                resourceId: prescription._id,
+                metadata: { diagnosis }
+            });
         }
 
         res.status(201).json(prescription);
@@ -65,14 +92,28 @@ router.post('/prescriptions', protect, authorize('Doctor'), async (req, res) => 
     }
 });
 
-// Search Patient by ABHA
+// Search Patient by ABHA or User ID (returns identity + consent status; clinical history requires ConsentGrant)
 router.get('/patients/:abhaId', protect, authorize('Doctor'), async (req, res) => {
     try {
-        const patient = await User.findOne({ abhaId: req.params.abhaId, role: 'Patient' });
+        const patient = await resolvePatient(req.params.abhaId);
         if (!patient) {
             return res.status(404).json({ message: 'Patient not found' });
         }
-        res.json(patient);
+        const activeGrant = await findActiveGrant({
+            patientId: patient._id,
+            granteeId: req.user._id,
+            requiredScope: 'PRESCRIPTIONS'
+        });
+        res.json({
+            _id: patient._id,
+            username: patient.username,
+            abhaId: patient.abhaId,
+            age: patient.age,
+            gender: patient.gender,
+            bloodGroup: patient.bloodGroup,
+            consentActive: Boolean(activeGrant),
+            consentExpiresAt: activeGrant ? activeGrant.expiresAt : null
+        });
     } catch (error) {
         console.error(error);
         res.status(500).json({ message: 'Server error' });
@@ -81,14 +122,132 @@ router.get('/patients/:abhaId', protect, authorize('Doctor'), async (req, res) =
 
 // Register Patient via ABHA OTP
 router.post('/patients/abha-register', protect, authorize('Doctor'), abhaController.registerPatientViaAbha);
-// Get Patient Prescriptions
+// Get Patient Prescriptions (Consent-enforced)
 router.get('/prescriptions/:abhaId', protect, authorize('Doctor'), async (req, res) => {
     try {
-        const prescriptions = await Prescription.find({ abhaId: req.params.abhaId }).sort({ date: -1 });
+        const patient = await resolvePatient(req.params.abhaId);
+        if (!patient) {
+            return res.status(404).json({ message: 'Patient not found' });
+        }
+
+        const activeGrant = await findActiveGrant({
+            patientId: patient._id,
+            granteeId: req.user._id,
+            requiredScope: 'PRESCRIPTIONS'
+        });
+
+        if (!activeGrant) {
+            return res.status(403).json({
+                consentRequired: true,
+                message: 'Active patient consent is required to view this patient\'s medical history.',
+                patient: {
+                    _id: patient._id,
+                    username: patient.username,
+                    abhaId: patient.abhaId
+                }
+            });
+        }
+
+        const filter = buildPatientRecordFilter(patient);
+        if (activeGrant.allowedPrescriptionIds && activeGrant.allowedPrescriptionIds.length > 0) {
+            filter._id = { $in: activeGrant.allowedPrescriptionIds };
+        }
+        const prescriptions = await Prescription.find(filter).sort({ date: -1 });
+
+        await logAuditEvent({
+            req,
+            patientId: patient._id,
+            actorId: req.user._id,
+            actorRole: 'Doctor',
+            actorName: req.user.username || 'Doctor',
+            action: 'PRESCRIPTION_VIEWED',
+            resourceType: 'PatientProfile',
+            resourceId: patient._id,
+            consentGrantId: activeGrant._id,
+            metadata: { count: prescriptions.length }
+        });
+
         res.json(prescriptions);
     } catch (error) {
         console.error(error);
         res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Get Patient Lab Orders & Completed Reports (Consent-enforced)
+router.get('/patients/:abhaId/lab-orders', protect, authorize('Doctor'), async (req, res) => {
+    try {
+        const patient = await resolvePatient(req.params.abhaId);
+        if (!patient) {
+            return res.status(404).json({ message: 'Patient not found' });
+        }
+
+        const activeGrant = await findActiveGrant({
+            patientId: patient._id,
+            granteeId: req.user._id,
+            requiredScope: 'LAB_REPORTS'
+        });
+        if (!activeGrant) {
+            return res.status(403).json({
+                consentRequired: true,
+                message: 'Active patient consent is required to view diagnostic lab reports.',
+                patient: { _id: patient._id, username: patient.username, abhaId: patient.abhaId }
+            });
+        }
+
+        const orders = await LabTestOrder.find({ patientId: patient._id })
+            .populate('pathologistId', 'username address')
+            .sort({ createdAt: -1 });
+
+        await logAuditEvent({
+            req,
+            patientId: patient._id,
+            actorId: req.user._id,
+            actorRole: 'Doctor',
+            actorName: req.user.username || 'Doctor',
+            action: 'LAB_REPORT_VIEWED',
+            resourceType: 'PatientProfile',
+            resourceId: patient._id,
+            consentGrantId: activeGrant._id,
+            metadata: { count: orders.length }
+        });
+
+        res.json(orders);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Order a Lab Test directly to a preferred local Pathologist
+router.post('/lab-orders', protect, authorize('Doctor'), async (req, res) => {
+    try {
+        const { patientIdentifier, pathologistId, testName, prescriptionId, notes } = req.body;
+        if (!patientIdentifier || !pathologistId || !testName) {
+            return res.status(400).json({ message: 'patientIdentifier, pathologistId, and testName are required' });
+        }
+
+        const patient = await resolvePatient(patientIdentifier);
+        if (!patient) return res.status(404).json({ message: 'Patient not found' });
+
+        const lab = await User.findOne({ _id: pathologistId, role: 'Pathologist', isVerified: true });
+        if (!lab) return res.status(404).json({ message: 'Verified Pathologist lab not found' });
+
+        const order = await LabTestOrder.create({
+            patientId: patient._id,
+            patientName: patient.username || 'Patient',
+            pathologistId: lab._id,
+            doctorId: req.user._id,
+            testName: testName.trim(),
+            prescriptionId: prescriptionId || undefined,
+            notes: notes || '',
+            status: 'Pending'
+        });
+
+        res.status(201).json(order);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Server error creating lab order' });
     }
 });
 
@@ -222,7 +381,7 @@ router.post('/appointments/:id/finish', protect, authorize('Doctor'), async (req
         const appointment = await Appointment.findOne({ _id: req.params.id, doctorId: req.user.id });
         if (!appointment) return res.status(404).json({ message: 'Appointment not found' });
         
-        appointment.status = 'Finished';
+        appointment.status = 'Completed';
         await appointment.save();
         res.json(appointment);
     } catch (error) {

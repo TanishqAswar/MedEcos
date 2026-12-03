@@ -4,25 +4,50 @@ const { protect, authorize } = require('../middleware/authMiddleware');
 const Prescription = require('../models/Prescription');
 const User = require('../models/User');
 const LabTestOrder = require('../models/LabTestOrder');
-const multer = require('multer');
 const { uploadToCloudinary, deleteFromCloudinaryByUrl } = require('../utils/cloudinary');
+const { medicalUpload } = require('../utils/uploadHelper');
+const { resolvePatient, buildPatientRecordFilter } = require('../utils/patientResolver');
+const { findActiveGrant } = require('../services/consentService');
+const { logAuditEvent } = require('../services/auditService');
+const { syncLabReportToVault } = require('../services/vaultService');
 
-const upload = multer({ storage: multer.memoryStorage() });
-
-// Get Lab Tests for a Patient (Lookup by ABHA ID)
+// Get Lab Tests for a Patient (Lookup by ABHA ID or User ID - Consent-enforced)
 router.get('/patients/:abhaId/lab-tests', protect, authorize('Pathologist'), async (req, res) => {
     try {
         const { abhaId } = req.params;
-        
-        // Find patient
-        const patient = await User.findOne({ abhaId, role: 'Patient' });
+
+        const patient = await resolvePatient(abhaId);
         if (!patient) {
             return res.status(404).json({ message: 'Patient not found' });
         }
 
-        // Find prescriptions for this patient that contain lab tests
-        const prescriptions = await Prescription.find({ 
-            abhaId, 
+        let grant = await findActiveGrant({
+            patientId: patient._id,
+            granteeId: req.user._id,
+            requiredScope: 'LAB_REPORTS'
+        });
+        if (!grant) {
+            grant = await findActiveGrant({
+                patientId: patient._id,
+                granteeId: req.user._id,
+                requiredScope: 'PRESCRIPTIONS'
+            });
+        }
+        if (!grant) {
+            return res.status(403).json({
+                consentRequired: true,
+                message: 'Patient consent is required to view prescribed lab tests.',
+                patient: {
+                    _id: patient._id,
+                    username: patient.username,
+                    abhaId: patient.abhaId
+                }
+            });
+        }
+
+        const rxFilter = buildPatientRecordFilter(patient);
+        const prescriptions = await Prescription.find({
+            ...rxFilter,
             labTests: { $exists: true, $not: { $size: 0 } }
         }).sort({ date: -1 });
 
@@ -134,7 +159,7 @@ router.get('/orders', protect, authorize('Pathologist'), async (req, res) => {
 });
 
 // Update Lab Test Order Status
-router.put('/orders/:id/status', protect, authorize('Pathologist'), upload.single('reportFile'), async (req, res) => {
+router.put('/orders/:id/status', protect, authorize('Pathologist'), medicalUpload.single('reportFile'), async (req, res) => {
     try {
         const { status } = req.body;
         if (!['Pending', 'In_Progress', 'Completed'].includes(status)) {
@@ -145,6 +170,15 @@ router.put('/orders/:id/status', protect, authorize('Pathologist'), upload.singl
         if (!existingOrder) return res.status(404).json({ message: 'Order not found' });
 
         const updateData = { status };
+        if (req.body.notes !== undefined) updateData.notes = req.body.notes;
+        if (req.body.resultSummary !== undefined) updateData.resultSummary = req.body.resultSummary;
+        if (req.body.structuredResults !== undefined) {
+            try {
+                updateData.structuredResults = typeof req.body.structuredResults === 'string'
+                    ? JSON.parse(req.body.structuredResults)
+                    : req.body.structuredResults;
+            } catch (_) {}
+        }
         if (status === 'Completed') {
             updateData.dateCompleted = Date.now();
             
@@ -178,6 +212,25 @@ router.put('/orders/:id/status', protect, authorize('Pathologist'), upload.singl
         );
 
         if (!order) return res.status(404).json({ message: 'Order not found' });
+
+        if (status === 'Completed' && order.reportPdf) {
+            await syncLabReportToVault({
+                patientId: order.patientId,
+                labOrder: order,
+                reportUrl: order.reportPdf
+            });
+            await logAuditEvent({
+                req,
+                patientId: order.patientId,
+                actorId: req.user._id,
+                actorRole: 'Pathologist',
+                actorName: req.user.username || 'Pathologist',
+                action: 'LAB_REPORT_UPLOADED',
+                resourceType: 'LabTestOrder',
+                resourceId: order._id,
+                metadata: { testName: order.testName }
+            });
+        }
 
         res.json(order);
     } catch (error) {

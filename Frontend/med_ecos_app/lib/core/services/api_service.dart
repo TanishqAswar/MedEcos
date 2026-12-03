@@ -2,10 +2,18 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../utils/constants.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../models/patient_model.dart';
 import '../models/prescription_model.dart';
 import '../models/inventory_model.dart';
+
+class ConsentRequiredException implements Exception {
+  final String message;
+  final Map<String, dynamic>? patient;
+  ConsentRequiredException(this.message, [this.patient]);
+
+  @override
+  String toString() => message;
+}
 
 class ApiService {
   static final ApiService _instance = ApiService._internal();
@@ -200,6 +208,15 @@ class ApiService {
       final headers = await _getHeaders();
       final baseUrl = await _baseUrl;
       final response = await http.get(Uri.parse('$baseUrl/prescriptions/$patientId'), headers: headers);
+      if (response.statusCode == 403) {
+        final err = jsonDecode(response.body);
+        if (err is Map && err['consentRequired'] == true) {
+          throw ConsentRequiredException(
+            err['message']?.toString() ?? 'Patient consent is required',
+            err['patient'] as Map<String, dynamic>?,
+          );
+        }
+      }
       if (response.statusCode == 200) {
         final dynamic data = jsonDecode(response.body);
         List<dynamic> rxData;
@@ -239,6 +256,7 @@ class ApiService {
         )).toList();
       }
     } catch (e) {
+      if (e is ConsentRequiredException) rethrow;
       print('Error fetching patient prescriptions from server: $e');
     }
     // Fallback to local
@@ -354,7 +372,6 @@ class ApiService {
 
   Future<void> updatePrescriptionNotes(String id, String? doctorNotes, String? pharmacistNotes, String? status) async {
     final headers = await _getHeaders();
-    final baseUrl = await _baseUrl;
     final role = (await SharedPreferences.getInstance()).getString('user_role') ?? 'Patient';
     
     // Only Doctor or Pharmacist can update notes
@@ -451,10 +468,20 @@ class ApiService {
       );
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
+      } else if (response.statusCode == 403) {
+        final err = jsonDecode(response.body);
+        if (err is Map && err['consentRequired'] == true) {
+          throw ConsentRequiredException(
+            err['message']?.toString() ?? 'Patient consent is required',
+            err['patient'] as Map<String, dynamic>?,
+          );
+        }
+        throw Exception(err['message'] ?? 'Forbidden');
       } else {
         throw Exception('Failed to load lab tests: ${response.body}');
       }
     } catch (e) {
+      if (e is ConsentRequiredException) rethrow;
       throw Exception('Network error: $e');
     }
   }

@@ -1,6 +1,10 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/constants.dart';
 import '../../../core/models/patient_model.dart';
 import '../../../core/services/api_service.dart';
 import '../../prescription/screens/doctor_prescription_form_screen.dart' as doctor;
@@ -9,6 +13,7 @@ import '../../billing/screens/pharmacist_billing_screen.dart';
 import '../../../core/utils/medicine_utils.dart';
 import 'package:intl/intl.dart';
 import '../../../core/widgets/medecos_loader.dart';
+import '../../sharing/services/consent_share_service.dart';
 
 class PatientDetailsScreen extends StatefulWidget {
   final String patientId;
@@ -23,7 +28,10 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
   String _userRole = 'Doctor';
   Patient? _patient;
   List<dynamic> _prescriptions = [];
+  List<dynamic> _labOrders = [];
   bool _loading = true;
+  bool _consentRequired = false;
+  bool _requestingConsent = false;
 
   @override
   void initState() {
@@ -46,12 +54,57 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
       }
     }
 
-    final prescriptionsFromServer = await ApiService().fetchAllPrescriptionsForPatient(widget.patientId);
+    List<dynamic> prescriptionsFromServer = [];
+    List<dynamic> labOrdersFromServer = [];
+    bool consentRequired = false;
+    try {
+      prescriptionsFromServer = await ApiService().fetchAllPrescriptionsForPatient(widget.patientId);
+    } on ConsentRequiredException catch (_) {
+      consentRequired = true;
+    }
 
-    setState(() {
-      _prescriptions = prescriptionsFromServer;
-      _loading = false;
-    });
+    if (_userRole == 'Doctor' && !consentRequired) {
+      try {
+        final token = prefs.getString('jwt_token') ?? '';
+        final labRes = await http.get(
+          Uri.parse('${AppConstants.apiBaseUrl}/api/v1/doctor/patients/${widget.patientId}/lab-orders'),
+          headers: {'Authorization': 'Bearer $token'},
+        );
+        if (labRes.statusCode == 200) {
+          labOrdersFromServer = jsonDecode(labRes.body) as List<dynamic>;
+        }
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      setState(() {
+        _prescriptions = prescriptionsFromServer;
+        _labOrders = labOrdersFromServer;
+        _consentRequired = consentRequired;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _requestConsent() async {
+    setState(() => _requestingConsent = true);
+    try {
+      await ConsentShareService().requestConsent(
+        patientIdentifier: widget.patientId,
+        purpose: 'Consultation & medical history review',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Consent request sent to patient. Once approved, tap refresh.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _requestingConsent = false);
+    }
   }
 
   @override
@@ -155,6 +208,57 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
             ),
 
             const SizedBox(height: 32),
+            if (_consentRequired) ...[
+              Card(
+                color: Colors.amber.shade50,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: BorderSide(color: Colors.amber.shade300),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.lock_clock, color: Colors.amber.shade800),
+                          const SizedBox(width: 10),
+                          const Expanded(
+                            child: Text(
+                              'Patient Consent Required',
+                              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'MedEcos enforces time-limited, patient-approved consent before displaying historical prescriptions and Health Vault documents.',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          ElevatedButton.icon(
+                            onPressed: _requestingConsent ? null : _requestConsent,
+                            icon: const Icon(Icons.send),
+                            label: Text(_requestingConsent ? 'Sending...' : 'Request Consent'),
+                          ),
+                          const SizedBox(width: 12),
+                          OutlinedButton.icon(
+                            onPressed: _loadData,
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Refresh Status'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 24),
+            ],
             Text("Active Medicines", style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold, color: Colors.green)),
             const SizedBox(height: 16),
             ..._buildMedicineList(true),
@@ -209,6 +313,43 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
                 );
               },
             ),
+            if (_userRole == 'Doctor' && !_consentRequired) ...[
+              const SizedBox(height: 32),
+              Text("Diagnostic Lab Reports", style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              if (_labOrders.isEmpty)
+                const Text("No lab reports found for this patient.")
+              else
+                ..._labOrders.map((order) {
+                  final pdfUrl = order['reportPdf']?.toString() ?? '';
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    child: ListTile(
+                      leading: const CircleAvatar(
+                        backgroundColor: AppColors.doctorLight,
+                        child: Icon(Icons.biotech, color: AppColors.doctorPrimary),
+                      ),
+                      title: Text(order['testName'] ?? 'Lab Test', style: const TextStyle(fontWeight: FontWeight.bold)),
+                      subtitle: Text(
+                        'Status: ${order['status'] ?? 'Pending'}'
+                        '${order['resultSummary'] != null && order['resultSummary'].toString().isNotEmpty ? '\nSummary: ${order['resultSummary']}' : ''}',
+                      ),
+                      trailing: pdfUrl.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                              tooltip: 'Open Lab Report PDF',
+                              onPressed: () async {
+                                final uri = Uri.parse(pdfUrl);
+                                if (await canLaunchUrl(uri)) {
+                                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+                                }
+                              },
+                            )
+                          : null,
+                    ),
+                  );
+                }),
+            ],
           ],
         ),
       ),

@@ -3,18 +3,15 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
-import 'package:http_parser/http_parser.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/theme/app_colors.dart';
-import '../../../core/utils/constants.dart';
 import '../models/folder_model.dart';
 import '../models/document_model.dart';
 import '../services/health_vault_service.dart';
+import '../../sharing/widgets/share_document_sheet.dart';
 import 'document_viewer_screen.dart';
 
 class FolderDetailsScreen extends StatefulWidget {
@@ -258,61 +255,50 @@ class _FolderDetailsScreenState extends State<FolderDetailsScreen> {
       }
     }
 
-    // Attempt optional Cloudinary upload via backend for cloud URL sync
-    String? cloudUrl;
-    if (fileBytes != null || (savedPath.isNotEmpty && !savedPath.startsWith('data:'))) {
+    Uint8List? bytesToUpload = fileBytes;
+    if (bytesToUpload == null && savedPath.isNotEmpty && !savedPath.startsWith('data:')) {
       try {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Syncing document with Cloudinary secure storage...'), duration: Duration(seconds: 2)));
-        }
-        final prefs = await SharedPreferences.getInstance();
-        final token = prefs.getString('jwt_token') ?? '';
-        
-        var request = http.MultipartRequest(
-          'POST',
-          Uri.parse('${AppConstants.apiBaseUrl}/api/v1/patient/prescriptions/upload'),
-        );
-        if (token.isNotEmpty) {
-          request.headers.addAll({'Authorization': 'Bearer $token'});
-        }
-
-        final ext = p.extension(originalName).replaceAll('.', '').toLowerCase();
-        final contentType = ext == 'pdf'
-            ? MediaType('application', 'pdf')
-            : MediaType('image', ext == 'png' ? 'png' : 'jpeg');
-
-        Uint8List bytesToUpload = fileBytes ?? await File(savedPath).readAsBytes();
-        request.files.add(http.MultipartFile.fromBytes(
-          'file',
-          bytesToUpload,
-          filename: originalName,
-          contentType: contentType,
-        ));
-
-        final resStream = await request.send().timeout(const Duration(seconds: 12));
-        final res = await http.Response.fromStream(resStream);
-        if (res.statusCode == 200) {
-          final data = jsonDecode(res.body);
-          cloudUrl = data['secure_url'] ?? data['url'] ?? data['cloudinaryUrl'];
-        }
-      } catch (_) {
-        // Continue peacefully if offline or upload times out; local storage ensures file availability
-      }
+        bytesToUpload = await File(savedPath).readAsBytes();
+      } catch (_) {}
     }
 
-    await _service.addDocument(
-      folderId: _folder.id,
-      title: titleCtrl.text.trim().isEmpty ? originalName : titleCtrl.text.trim(),
-      fileType: fileType,
-      filePath: savedPath,
-      cloudUrl: cloudUrl,
-      fileSize: fileSize,
-      notes: notesCtrl.text.trim(),
-    );
+    String category = 'OTHER';
+    final slug = _folder.slug ?? _folder.name.toLowerCase();
+    if (slug.contains('prescription')) category = 'PRESCRIPTION';
+    else if (slug.contains('lab')) category = 'LAB_REPORT';
+    else if (slug.contains('bill') || slug.contains('discharge')) category = 'DISCHARGE_BILL';
+    else if (slug.contains('insur')) category = 'INSURANCE';
+
+    if (bytesToUpload != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Uploading securely to Protected Health Vault...'), duration: Duration(seconds: 2)),
+        );
+      }
+      await _service.uploadDocument(
+        folderId: _folder.id,
+        title: titleCtrl.text.trim().isEmpty ? originalName : titleCtrl.text.trim(),
+        fileType: fileType,
+        originalName: originalName,
+        bytes: bytesToUpload,
+        localPath: savedPath,
+        category: category,
+        notes: notesCtrl.text.trim(),
+      );
+    } else {
+      await _service.addDocument(
+        folderId: _folder.id,
+        title: titleCtrl.text.trim().isEmpty ? originalName : titleCtrl.text.trim(),
+        fileType: fileType,
+        filePath: savedPath,
+        fileSize: fileSize,
+        notes: notesCtrl.text.trim(),
+      );
+    }
 
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(cloudUrl != null ? 'Document uploaded & backed up to Cloudinary!' : 'Document saved securely in your Health Vault!'),
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Document saved securely in your Protected Health Vault!'),
       ));
       _loadDocs();
     }
@@ -488,6 +474,13 @@ class _FolderDetailsScreenState extends State<FolderDetailsScreen> {
                                       builder: (_) => DocumentViewerScreen(document: doc, folderColor: color),
                                     ),
                                   );
+                                } else if (val == 'share') {
+                                  showModalBottomSheet(
+                                    context: context,
+                                    isScrollControlled: true,
+                                    backgroundColor: Colors.transparent,
+                                    builder: (_) => ShareDocumentSheet(document: doc),
+                                  );
                                 } else if (val == 'delete') {
                                   final confirm = await showDialog<bool>(
                                     context: context,
@@ -508,6 +501,7 @@ class _FolderDetailsScreenState extends State<FolderDetailsScreen> {
                               },
                               itemBuilder: (_) => [
                                 const PopupMenuItem(value: 'view', child: Row(children: [Icon(Icons.visibility, size: 18), SizedBox(width: 8), Text('Open & Preview')])),
+                                const PopupMenuItem(value: 'share', child: Row(children: [Icon(Icons.lock_person, color: AppColors.primary, size: 18), SizedBox(width: 8), Text('Protected Share')])),
                                 const PopupMenuItem(value: 'delete', child: Row(children: [Icon(Icons.delete, color: Colors.red, size: 18), SizedBox(width: 8), Text('Delete', style: TextStyle(color: Colors.red))])),
                               ],
                             ),
